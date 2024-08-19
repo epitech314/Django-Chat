@@ -56,11 +56,19 @@ class ChatConsumer(AsyncWebsocketConsumer):
         '''Run on receiving text data from front-end.'''
         data = json.loads(text_data)
         # content = data.get('message')    # front-end message
-        content_type = data.get('type', 'TE')
+        content_type = data.get('type')
         content = data.get('content')
         uuid = data.get('uuid')
 
+        if not content_type:
+            await self.send(text_data=json.dumps({
+                'type': 'error',
+                'message': 'Content type not specified'
+            }))
+            return
+
         conversation = await self.get_or_create_conversation(uuid)
+
         if content_type == 'TE':
             user_message = await self.save_message(
                 conversation,
@@ -68,19 +76,38 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 content_type,
                 is_from_user=True
             )
-        elif content_type != ['IM', 'AU']:
-            user_message = await self.save_message(
-                conversation=conversation,
-                content=f"User uploaded a {'image' if content_type == 'IM' else 'audio'} file",
-                content_type=content_type,
-                file=content,
-                is_from_user=True
-            )
-            analysis_result = await self.multimodal_handler.process_message(user_message)
+        elif content_type in ['IM', 'AU']:
+            try:
+                file_data = content.split(',')[1]
+                file_bytes = base64.b64decode(file_data)
+                file_extension = 'png' if content_type == 'IM' else 'mp3'
+                file_name = f"user_upload_{uuid}.{file_extension}"
+
+                user_message = await self.save_message(
+                    conversation=conversation,
+                    content=f"User uploaded a {'image' if content_type == 'IM' else 'audio'} file",
+                    content_type=content_type,
+                    is_from_user=True,
+                    file_content=ContentFile(file_bytes, name=file_name)
+                )
+
+                analysis_result = await self.multimodal_handler.process_message(user_message)
+                await self.send(text_data=json.dumps({
+                    'type': 'analysis_result',
+                    'result': analysis_result
+                }))
+            except Exception as e:
+                await self.send(text_data=json.dumps({
+                    'type': 'error',
+                    'message': f'Error processing file: {str(e)}'
+                }))
+                return
+        else:
             await self.send(text_data=json.dumps({
-                'type': 'analysis_result',
-                'result': analysis_result
+                'type': 'error',
+                'message': f'Unsupported content type: {content_type}'
             }))
+            return
 
         await self.process_response(content, conversation, user_message)
 
@@ -163,7 +190,6 @@ class ChatConsumer(AsyncWebsocketConsumer):
         )
         if file_content:
             msg.file.save(file_content.name, file_content, save=True)
-
         return msg
 
 
