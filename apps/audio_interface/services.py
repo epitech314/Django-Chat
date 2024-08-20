@@ -1,57 +1,74 @@
 # apps/audio_interface/services.py
 
-import io
-import numpy as np
+import asyncio
 import librosa
 import speech_recognition as sr
-from transformers import AutoFeatureExtractor
 from gtts import gTTS
-from asgiref.sync import sync_to_async
-from channels.db import database_sync_to_async
-
-from .models import AudioMessage
+import tempfile
+import soundfile as sf
 
 
 class VoiceModalHandler:
-    def __init__(self) -> None:
-        self.speech_recognizer = sr.Recognizer()
-
-    async def process_message(self, message):
-        if message.content_type == 'AU':
-            return await self.process_audio(message)
-        else:
-            return
+    def __init__(self):
+        self.recognizer = sr.Recognizer()
 
     async def process_audio(self, message):
-        audio_file = message.file.path
-        text = await sync_to_async(self.speech_to_text)(audio_file)
-        analysis_result = {'transcription': text}
-        await self.create_audio_analysis(message, analysis_result)
-        return analysis_result
-
-    @database_sync_to_async
-    def create_audio_analysis(self, message, analysis_result):
-        AudioMessage.objects.create(
-            message=message,
-            transcript=analysis_result,
-            duration=duration
-        )
-
-    def speech_to_text(self, audio_file):
-        with sr.AudioFile(audio_file) as source:
-            audio = self.speech_recognizer.record(source)
-        try:
-            text = self.speech_recognizer.recognize_google(audio)
-        except sr.UnknownValueError:
-            text = "Speech recognition could not understand the audio"
-        except sr.RequestError:
-            text = "Could not request results from the speech recognition service"
+        audio_file = message.audio_content.audio_file.path
+        text = await self.speech_to_text(audio_file)
+        duration = await self.get_audio_duration(audio_file)
+        await self.update_audio_message(message.audio_content, text, duration)
         return text
 
-    async def text_to_speech(self, text, output_file):
-        def _text_to_speech():
-            tts = gTTS(text=text, lang='en')
-            tts.save(output_file)
-            return output_file
+    async def speech_to_text(self, audio_file):
+        def recognize():
+            with sr.AudioFile(audio_file) as source:
+                audio = self.recognizer.record(source)
+            try:
+                return self.recognizer.recognize_google(audio)
+            except sr.UnknownValueError:
+                return "Speech recognition could not understand the audio"
+            except sr.RequestError:
+                return "Could not request results from the speech recognition service"
 
-        return await sync_to_async(_text_to_speech)()
+        return await asyncio.to_thread(recognize)
+
+    async def text_to_speech(self, text):
+        def generate_audio():
+            tts = gTTS(text=text, lang='en')
+            temp_file = tempfile.NamedTemporaryFile(
+                delete=False, suffix=".mp3")
+            tts.save(temp_file.name)
+            return temp_file.name
+
+        audio_file = await asyncio.to_thread(generate_audio)
+        with open(audio_file, 'rb') as f:
+            audio_content = f.read()
+        return audio_content
+
+    async def get_audio_duration(self, audio_file):
+        def get_duration():
+            y, sr = librosa.load(audio_file)
+            return librosa.get_duration(y=y, sr=sr)
+
+        return await asyncio.to_thread(get_duration)
+
+    @staticmethod
+    async def update_audio_message(audio_message, transcript, duration):
+        audio_message.transcript = transcript
+        audio_message.duration = duration
+        await asyncio.to_thread(audio_message.save)
+
+    @staticmethod
+    async def convert_audio_format(input_file, output_file, target_sr=22050):
+        def convert():
+            # Load the audio file
+            y, sr = librosa.load(input_file, sr=None)
+
+            # Resample if necessary
+            if sr != target_sr:
+                y = librosa.resample(y, orig_sr=sr, target_sr=target_sr)
+
+            # Write the audio file
+            sf.write(output_file, y, target_sr)
+
+        await asyncio.to_thread(convert)

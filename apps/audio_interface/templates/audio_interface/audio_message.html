@@ -21,8 +21,8 @@
                         <div class="question-area d-flex justify-content-end">
                             {% if message.content_type == 'AU' %}
                                 <div class="audio-message">
-                                    <audio controls src="{{ message.voice_content.audio_file.url }}"></audio>
-                                    <span>{{ message.voice_content.transcript }}</span>
+                                    <audio controls src="{{ message.audio_content.audio_file.url }}"></audio>
+                                    <span>{{ message.audio_content.transcript }}</span>
                                 </div>
                             {% else %}
                                 <p>{{ message.chat_content.content }}</p>
@@ -35,8 +35,8 @@
                                     <div class="message-content">
                                         {% if message.content_type == 'AU' %}
                                             <div class="audio-message">
-                                                <audio controls src="{{ message.voice_content.audio_file.url }}"></audio>
-                                                <span>{{ message.voice_content.transcript }}</span>
+                                                <audio controls src="{{ message.audio_content.audio_file.url }}"></audio>
+                                                <span>{{ message.audio_content.transcript }}</span>
                                             </div>
                                         {% else %}
                                             {{ message.chat_content.content|markdown_to_html|safe }}
@@ -62,11 +62,11 @@
 </div>
 {% endblock content %}
 
-{% block extra_js %}
-<script src="https://cdnjs.cloudflare.com/ajax/libs/recorderjs/0.1.0/recorder.js"></script>
+{% block on_page_js %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/RecordRTC/5.6.2/RecordRTC.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <script>
-    let mediaRecorder;
-    let audioChunks = [];
+    let recorder;
     const startRecordingButton = document.getElementById('startRecording');
     const stopRecordingButton = document.getElementById('stopRecording');
     const messageInput = document.getElementById('messageInput');
@@ -78,8 +78,8 @@
 
     function connectWebSocket() {
         const conversationId = '{{ conversation.id }}';
-        const wsScheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        const wsPath = `${wsScheme}://${window.location.host}/ws/chat/${conversationId}/`;
+        const wsScheme = window.location.protocol === 'http:' ? 'ws' : 'ws';
+        const wsPath = `${wsScheme}://${window.location.host}/ws/audio_chat/${conversationId}/`;
         
         chatSocket = new WebSocket(wsPath);
 
@@ -102,7 +102,7 @@
             console.log(data.message);
         } else if (data.type === 'title_update') {
             conversationTitle.textContent = data.title;
-        } else if (data.event === 'on_parser_stream' || data.event === 'on_parser_end') {
+        } else if (data.type === 'transcription' || data.type === 'ai_response') {
             updateOrCreateMessage(data);
         }
     }
@@ -116,19 +116,19 @@
             qaContainer.appendChild(messageElement);
         }
 
-        if (data.content_type === 'AU') {
+        if (data.type === 'transcription') {
+            messageElement.innerHTML = `
+                <div class="card-body">
+                    <div class="message-content">${data.message}</div>
+                </div>
+            `;
+        } else if (data.type === 'ai_response') {
             messageElement.innerHTML = `
                 <div class="card-body">
                     <div class="audio-message">
                         <audio controls src="${data.audio_url}"></audio>
-                        <span>${data.transcript}</span>
+                        <div class="message-content">${marked.parse(data.message)}</div>
                     </div>
-                </div>
-            `;
-        } else {
-            messageElement.innerHTML = `
-                <div class="card-body">
-                    <div class="message-content">${marked(data.content)}</div>
                 </div>
             `;
         }
@@ -137,28 +137,32 @@
     }
 
     startRecordingButton.onclick = async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaRecorder = new MediaRecorder(stream);
-        mediaRecorder.start();
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            recorder = new RecordRTC(stream, {
+                type: 'audio',
+                mimeType: 'audio/webm',
+                recorderType: RecordRTC.StereoAudioRecorder,
+                numberOfAudioChannels: 1,
+                desiredSampRate: 16000
+            });
+            recorder.startRecording();
 
-        mediaRecorder.ondataavailable = (event) => {
-            audioChunks.push(event.data);
-        };
-
-        startRecordingButton.disabled = true;
-        stopRecordingButton.disabled = false;
+            startRecordingButton.disabled = true;
+            stopRecordingButton.disabled = false;
+        } catch (error) {
+            console.error('Error starting recording:', error);
+        }
     };
 
     stopRecordingButton.onclick = () => {
-        mediaRecorder.stop();
-        startRecordingButton.disabled = false;
-        stopRecordingButton.disabled = true;
-    };
+        recorder.stopRecording(() => {
+            const blob = recorder.getBlob();
+            sendAudioMessage(blob);
 
-    mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(audioChunks, { type: 'audio/wav' });
-        audioChunks = [];
-        sendAudioMessage(audioBlob);
+            startRecordingButton.disabled = false;
+            stopRecordingButton.disabled = true;
+        });
     };
 
     function sendAudioMessage(audioBlob) {
@@ -195,4 +199,4 @@
     // Connect WebSocket when the page loads
     connectWebSocket();
 </script>
-{% endblock extra_js %}
+{% endblock on_page_js %}
